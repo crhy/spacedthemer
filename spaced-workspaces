@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Spaced Workspaces: per-workspace wallpaper and conky for Spaced Linux.
+
+Detects the current Compiz cube face from X root properties, applies the
+workspace's wallpaper through org.mate.background, and starts and stops the
+conky instances it launched itself. No systemd, no third-party Python modules.
+"""
+import configparser
+import ctypes
+import json
+import os
+import random
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+X = ctypes.CDLL("libX11.so.6")
+X.XOpenDisplay.restype = ctypes.c_void_p
+X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XDefaultRootWindow.restype = ctypes.c_ulong
+X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+X.XInternAtom.restype = ctypes.c_ulong
+X.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+X.XGetWindowProperty.restype = ctypes.c_int
+X.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                ctypes.POINTER(ctypes.c_void_p)]
+X.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+X.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+X.XPending.restype = ctypes.c_int
+X.XPending.argtypes = [ctypes.c_void_p]
+X.XConnectionNumber.restype = ctypes.c_int
+X.XConnectionNumber.argtypes = [ctypes.c_void_p]
+X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X.XScreenOfDisplay.restype = ctypes.c_void_p
+X.XScreenOfDisplay.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X.XWidthOfScreen.restype = ctypes.c_int
+X.XWidthOfScreen.argtypes = [ctypes.c_void_p]
+X.XHeightOfScreen.restype = ctypes.c_int
+X.XHeightOfScreen.argtypes = [ctypes.c_void_p]
+X.XFree.argtypes = [ctypes.c_void_p]
+X.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+PROPERTY_CHANGE_MASK = 1 << 15
+SUBSTRUCTURE_NOTIFY_MASK = 1 << 17
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "spaced-workspaces"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "spaced-workspaces"
+CONFIG_FILE = CONFIG_DIR / "config.ini"
+PID_FILE = CACHE_DIR / "run.pid"
+LOG_FILE = CACHE_DIR / "spaced-workspaces.log"
+
+EXAMPLE_CONFIG = """[general]
+; Seconds to wait after login so Spaced's theme monitor finishes first.
+startup_delay = 3
+; Seconds of quiet before a cube spin is applied (debounce).
+debounce = 0.4
+
+[all]
+; Conkys here start once and are never restarted. Add 'sticky' to their
+; own_window_hints so they stay on the face they started on.
+; conky = ~/.config/spaced-workspaces/conky/system.conkyrc
+
+[default]
+; Wallpaper for workspaces that do not set one.
+wallpaper = /usr/share/backgrounds/spaced/SpacedBack.jpg
+
+[workspace 1]
+; wallpaper = ~/Pictures/work.jpg
+; wallpaper_options = zoom
+; conky = ~/.config/spaced-workspaces/conky/clock.conkyrc
+; on_enter = notify-send "Workspace 1"
+"""
+
+
+class XDisplay:
+    """A libX11 connection: root window, screen size, property reads, events."""
+
+    def __init__(self, name=None):
+        self.dpy = X.XOpenDisplay(name.encode() if name else None)
+        if not self.dpy:
+            raise SystemExit("spaced-workspaces: cannot open X display")
+        self.root = X.XDefaultRootWindow(self.dpy)
+        screen = X.XScreenOfDisplay(self.dpy, 0)
+        self.width = X.XWidthOfScreen(screen)
+        self.height = X.XHeightOfScreen(screen)
+        X.XSelectInput(self.dpy, self.root, PROPERTY_CHANGE_MASK | SUBSTRUCTURE_NOTIFY_MASK)
+        X.XSync(self.dpy, 0)
+
+    def fd(self):
+        return X.XConnectionNumber(self.dpy)
+
+    def _atom(self, name):
+        return X.XInternAtom(self.dpy, name.encode(), 0)
+
+    def _get_prop(self, atom, want, offset=0):
+        t = ctypes.c_ulong(); fmt = ctypes.c_int(); n = ctypes.c_ulong()
+        after = ctypes.c_ulong(); data = ctypes.c_void_p()
+        rc = X.XGetWindowProperty(self.dpy, self.root, atom, offset, want, 0, 0,
+                                  ctypes.byref(t), ctypes.byref(fmt), ctypes.byref(n),
+                                  ctypes.byref(after), ctypes.byref(data))
+        if rc or not data.value:
+            if data.value:
+                X.XFree(data)
+            return None, 0, 0
+        buf = ctypes.string_at(data, n.value * 8)
+        X.XFree(data)
+        return buf, fmt.value, n.value
+
+    def read_card32(self, prop):
+        """Read a CARD32 root property.
+
+        Servers store CARD32 differently: some keep elements contiguous (4
+        bytes each), others in 8-byte slots. A probe read of the last element
+        says which layout the buffer uses.
+        """
+        atom = self._atom(prop)
+        buf, fmt, count = self._get_prop(atom, 256)
+        if buf is None or fmt != 32 or not count:
+            return []
+        probe, _, _ = self._get_prop(atom, 1, offset=count - 1)
+        last = int.from_bytes(probe[:4], "little") if probe else None
+        vals = [int.from_bytes(buf[i * 4:i * 4 + 4], "little") for i in range(count)]
+        if last is not None and vals[-1] != last:
+            return [int.from_bytes(buf[i * 8:i * 8 + 4], "little") for i in range(count)]
+        return vals
+
+    def geometry(self):
+        g = self.read_card32("_NET_DESKTOP_GEOMETRY")
+        return (g[0], g[1]) if len(g) >= 2 else None
+
+    def viewports(self):
+        v = self.read_card32("_NET_DESKTOP_VIEWPORT")
+        return [(v[i], v[i + 1]) for i in range(0, len(v) - 1, 2)]
+
+    def current_desktop(self):
+        c = self.read_card32("_NET_CURRENT_DESKTOP")
+        return c[0] if c else 0
+
+    def has_pending(self):
+        return X.XPending(self.dpy) > 0
+
+    def next_event(self):
+        buf = ctypes.create_string_buffer(256)
+        X.XNextEvent(self.dpy, buf)
+        return ctypes.cast(buf, ctypes.POINTER(ctypes.c_int)).contents.value
+
+    def sync(self):
+        X.XSync(self.dpy, 0)
+
+    def close(self):
+        X.XCloseDisplay(self.dpy)
+
+
+def detect_face(geometry, viewports, current, screen_w, screen_h):
+    """Work out (face, face count) from the root properties.
+
+    Compiz on Spaced uses one wide desktop split into a grid of faces, so
+    _NET_CURRENT_DESKTOP stays 0 and the face comes from the viewport origin
+    and the total geometry. Real desktops (Marco) report one viewport per
+    desktop and a current desktop index.
+    """
+    if geometry and screen_w and geometry[0] > screen_w:
+        faces_x = max(1, geometry[0] // screen_w)
+        faces_y = max(1, geometry[1] // screen_h) if screen_h else 1
+        vx, vy = viewports[0] if viewports else (0, 0)
+        face = (vx // screen_w) + (vy // screen_h) * faces_x
+        return min(face, faces_x * faces_y - 1), faces_x * faces_y
+    count = len(viewports) or 1
+    return min(current, count - 1), count
+
+
+def load_config(path=CONFIG_FILE):
+    """Parse config.ini. Returns a dict with general, all, default, workspaces."""
+    cfg = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    cfg.optionxform = str
+    if path.exists():
+        cfg.read(path)
+    general = {
+        "startup_delay": cfg.getint("general", "startup_delay", fallback=3),
+        "debounce": cfg.getfloat("general", "debounce", fallback=0.4),
+    }
+    all_conky = [p.strip() for p in cfg.get("all", "conky", fallback="").splitlines() if p.strip()]
+    default = {
+        "wallpaper": cfg.get("default", "wallpaper", fallback=""),
+        "wallpaper_options": cfg.get("default", "wallpaper_options", fallback=""),
+    }
+    workspaces = {}
+    for section in cfg.sections():
+        if not section.startswith("workspace "):
+            continue
+        try:
+            num = int(section.split()[1])
+        except (IndexError, ValueError):
+            continue
+        workspaces[num] = {
+            "wallpaper": cfg.get(section, "wallpaper", fallback=""),
+            "wallpaper_options": cfg.get(section, "wallpaper_options", fallback=""),
+            "conky": [p.strip() for p in cfg.get(section, "conky", fallback="").splitlines() if p.strip()],
+            "on_enter": cfg.get(section, "on_enter", fallback=""),
+        }
+    return {"general": general, "all": all_conky, "default": default, "workspaces": workspaces}
+
+
+def expand(path):
+    return os.path.expanduser(os.path.expandvars(path))
+
+
+def log(msg):
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def pick_wallpaper(ws, default):
+    """The workspace's wallpaper, or the default. A folder picks a random image."""
+    path = expand(ws.get("wallpaper") or default.get("wallpaper") or "")
+    if not path:
+        return None, ""
+    p = Path(path)
+    options = ws.get("wallpaper_options") or default.get("wallpaper_options") or ""
+    if p.is_dir():
+        images = sorted(f for f in p.iterdir() if f.suffix.lower() in
+                        (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"))
+        if not images:
+            return None, options
+        return str(random.choice(images)), options
+    return str(p), options
+
+
+def set_wallpaper(path, options, runner=subprocess.run):
+    if not path:
+        return
+    runner(["gsettings", "set", "org.mate.background", "picture-filename", path])
+    if options:
+        runner(["gsettings", "set", "org.mate.background", "picture-options", options])
+
+
+def is_sticky(conky_path):
+    try:
+        text = Path(expand(conky_path)).read_text(errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("own_window_hints"):
+            return "sticky" in line
+    return False
+
+
+class ConkyManager:
+    """Starts and stops the conkys it launched. Never touches a conky run by hand."""
+
+    def __init__(self, runner=subprocess.run, popen=subprocess.Popen):
+        self.running = {}
+        self.runner = runner
+        self.popen = popen
+
+    def start(self, conky_path):
+        path = expand(conky_path)
+        if path in self.running and self.running[path].poll() is None:
+            return
+        proc = self.popen(["conky", "-c", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.running[path] = proc
+
+    def start_shared(self, conky_paths):
+        for path in conky_paths:
+            self.start(path)
+
+    def stop_face(self, conky_paths):
+        for path in conky_paths:
+            key = expand(path)
+            proc = self.running.pop(key, None)
+            if proc and proc.poll() is None:
+                proc.terminate()
+
+    def stop_all(self):
+        for proc in self.running.values():
+            if proc.poll() is None:
+                proc.terminate()
+        self.running.clear()
+
+    def status(self):
+        return {expand(k): (v.poll() is None) for k, v in self.running.items()}
+
+
+class Workspaces:
+    def __init__(self, config=None, display=None, conky=None):
+        self.config = config or load_config()
+        self.display = display
+        self.conky = conky or ConkyManager()
+        self.face = None
+
+    def workspace_settings(self, face):
+        num = face + 1
+        ws = self.config["workspaces"].get(num, {})
+        return ws, self.config["default"]
+
+    def apply_face(self, face):
+        ws, default = self.workspace_settings(face)
+        path, options = pick_wallpaper(ws, default)
+        set_wallpaper(path, options)
+        own = ws.get("conky", [])
+        self.conky.stop_face([p for p in own if not is_sticky(p)])
+        self.conky.start_shared(own)
+        if ws.get("on_enter"):
+            subprocess.run(ws["on_enter"], shell=True)
+        log(f"face {face + 1}: wallpaper {path or 'none'}, {len(own)} conky(s)")
+        self.face = face
+
+    def run(self, no_delay=False):
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        PID_FILE.write_text(str(os.getpid()))
+        self.display = self.display or XDisplay()
+        log("started")
+        if not no_delay:
+            time.sleep(self.config["general"]["startup_delay"])
+        self.conky.start_shared(self.config["all"])
+        face, _ = self.current_face()
+        self.apply_face(face)
+        debounce = self.config["general"]["debounce"]
+        last_change = 0.0
+        stop = False
+        reload = False
+
+        def on_term(signum, frame):
+            nonlocal stop
+            stop = True
+
+        def on_hup(signum, frame):
+            nonlocal reload
+            reload = True
+
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_hup)
+        while not stop:
+            readable, _, _ = select.select([self.display.fd()], [], [], debounce)
+            if reload:
+                reload = False
+                self.config = load_config()
+                self.conky.start_shared(self.config["all"])
+                face, _ = self.current_face()
+                self.apply_face(face)
+                continue
+            if readable:
+                while self.display.has_pending():
+                    self.display.next_event()
+                last_change = time.time()
+                continue
+            if last_change and time.time() - last_change >= debounce:
+                face, _ = self.current_face()
+                if face != self.face:
+                    self.apply_face(face)
+                last_change = 0.0
+        self.conky.stop_all()
+        PID_FILE.unlink(missing_ok=True)
+        log("stopped")
+
+    def current_face(self):
+        face, count = detect_face(self.display.geometry(), self.display.viewports(),
+                                  self.display.current_desktop(), self.display.width, self.display.height)
+        return face, count
+
+
+def cmd_current(args):
+    w = Workspaces()
+    w.display = XDisplay()
+    face, count = w.current_face()
+    if "--json" in args:
+        print(json.dumps({"workspace": face + 1, "faces": count}))
+    else:
+        print(f"workspace {face + 1} of {count}")
+
+
+def cmd_watch(_):
+    w = Workspaces()
+    w.display = XDisplay()
+    last = None
+    while True:
+        face, count = w.current_face()
+        if face != last:
+            print(f"workspace {face + 1} of {count}", flush=True)
+            last = face
+        time.sleep(0.3)
+
+
+def cmd_status(_):
+    if PID_FILE.exists():
+        pid = int(PID_FILE.read_text())
+        try:
+            os.kill(pid, 0)
+            print(f"running (pid {pid})")
+            return
+        except OSError:
+            pass
+    print("not running")
+
+
+def cmd_reload(_):
+    if not PID_FILE.exists():
+        print("not running")
+        return
+    os.kill(int(PID_FILE.read_text()), signal.SIGHUP)
+    print("reloaded")
+
+
+def cmd_stop(_):
+    if not PID_FILE.exists():
+        print("not running")
+        return
+    os.kill(int(PID_FILE.read_text()), signal.SIGTERM)
+    print("stopped")
+
+
+def cmd_init(args):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if CONFIG_FILE.exists() and "--force" not in args:
+        print(f"{CONFIG_FILE} exists; use --force to reset it")
+        return
+    CONFIG_FILE.write_text(EXAMPLE_CONFIG)
+    print(f"wrote {CONFIG_FILE}")
+
+
+def main(argv):
+    args = argv[1:]
+    if not args:
+        print("usage: spaced-workspaces [current|watch|status|reload|stop|init|run]")
+        return 2
+    cmd = args[0]
+    handlers = {"current": cmd_current, "watch": cmd_watch, "status": cmd_status,
+                "reload": cmd_reload, "stop": cmd_stop, "init": cmd_init,
+                "run": lambda a: Workspaces().run(no_delay="--no-delay" in a)}
+    if cmd not in handlers:
+        print(f"unknown command: {cmd}")
+        return 2
+    handlers[cmd](args[1:])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
