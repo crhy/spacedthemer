@@ -1,5 +1,7 @@
 # Spaced Workspaces
 
+Created and maintained by [@Logansfury](https://github.com/Logansfury), with [@crhy](https://github.com/crhy) for [Spaced Linux](https://github.com/crhy/spaced), which ships it as the package `spaced-themer`. Both use the files in this repository. Licence: [rhY License 1.0](LICENSE).
+
 Give each workspace its own wallpaper (picture, slideshow or live video), conky widgets, desktop icons, icon theme, mouse pointer, fonts, apps menu icon and panel. Built for **Spaced Linux 11.26** (Devuan Ceres, MATE, Compiz).
 
 ## Install
@@ -208,3 +210,12 @@ on_enter = notify-send "Workspace $SPACED_WORKSPACE"
 * The log is in `~/.cache/spaced-workspaces/` (`spaced-workspaces.log`, `conky.log` and `video.log`).
 * To uninstall, run `./uninstall.sh`. It puts every workspace's desktop icons back on the Desktop first. Add `--purge` to also delete your config.
 * To change your normal pointer or icon settings, use the **Fallback** page rather than MATE's own settings. Spaced Workspaces sets these again every time you switch workspaces.
+
+## Changes in the Spaced copy
+
+* Turning it off, or a crash, gives back your files and settings. A theme or wallpaper you picked while it was running is kept.
+* Your own conkys are left alone. `killall_conky = true` brings back closing all of them on every switch.
+* A typing mistake in `config.ini` no longer stops a running program, and the settings window sets a damaged file aside instead of overwriting it.
+* With nothing to look after it sleeps for a minute at a time instead of waking every second.
+* The line in `/tmp/startup-status.log` is gone. Any user can put a link there under that name, and the program would write through it.
+* The settings window uses the look of the other Spaced apps when it finds it, and follows your GTK theme elsewhere.
